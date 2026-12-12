@@ -50,6 +50,14 @@ def test_invalid_llm_provider(monkeypatch):
         load_settings()
 
 
+def test_nvidia_provider_accepted(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "nvidia")
+    monkeypatch.setenv("LLM_API_KEY", "fake-key-for-test")
+    s = load_settings()
+    assert s.llm_provider == "nvidia"
+    assert s.llm_api_key == "fake-key-for-test"
+
+
 def test_scan_interval_custom(monkeypatch):
     monkeypatch.setenv("SCAN_INTERVAL_SECONDS", "60")
     assert load_settings().scan_interval_seconds == 60

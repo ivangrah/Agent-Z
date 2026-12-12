@@ -87,6 +87,38 @@ def test_ask_llm_request_exception(monkeypatch):
     assert ask_llm("p", s) is None
 
 
+def test_nvidia_uses_openai_compatible_endpoint(monkeypatch):
+    captured = {}
+
+    class R:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    def fake(url, **k):
+        captured["url"] = url
+        captured["payload"] = k["json"]
+        captured["headers"] = k["headers"]
+        return R()
+
+    monkeypatch.setattr(llm_mod.requests, "post", fake)
+    s = make_settings(
+        llm_provider="nvidia",
+        llm_api_key="key",
+        llm_model="nvidia/test-model",
+    )
+    assert ask_llm("p", s) == "ok"
+    assert captured["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert captured["payload"]["model"] == "nvidia/test-model"
+    assert captured["payload"]["messages"][0]["role"] == "system"
+    assert captured["headers"]["Authorization"] == "Bearer key"
+
+
+def test_nvidia_default_model_is_documented():
+    assert llm_mod.DEFAULT_MODELS["nvidia"] == "nvidia/llama-3.1-70b-instruct"
+
+
 def test_recommend_for_finding_prompt_excludes_snippet(monkeypatch):
     captured = {}
 

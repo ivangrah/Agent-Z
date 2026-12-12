@@ -6,12 +6,14 @@ BASE_URLS = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "nvidia": "https://integrate.api.nvidia.com/v1/chat/completions",
 }
 
 DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-4-5",
     "groq": "llama-3.3-70b",
+    "nvidia": "nvidia/llama-3.1-70b-instruct",
 }
 
 SYSTEM_PROMPT = "Tu es un expert en cybersécurité."
@@ -24,13 +26,13 @@ def _is_retryable_status(status_code: int) -> bool:
 
 
 def _extract_text(provider: str, data: dict) -> str:
-    if provider in ("openai", "groq"):
+    if provider in ("openai", "groq", "nvidia"):
         return data["choices"][0]["message"]["content"]
     return data["content"][0]["text"]
 
 
 def _build_payload(provider: str, model: str, prompt: str) -> dict:
-    if provider in ("openai", "groq"):
+    if provider in ("openai", "groq", "nvidia"):
         return {
             "model": model,
             "messages": [

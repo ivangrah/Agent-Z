@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 DEFAULT_DATABASE_URL = "sqlite:///data/security_agent.db"
 
-VALID_PROVIDERS = {"openai", "anthropic", "groq"}
+VALID_PROVIDERS = {"openai", "anthropic", "groq", "nvidia"}
 
 DEFAULT_SCAN_INTERVAL_SECONDS = 300
 

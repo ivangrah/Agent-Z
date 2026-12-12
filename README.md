@@ -2,7 +2,7 @@
 
 **Agent IA de sécurité 24/7** — service de détection et de recommandations de sécurité pour code source et logs d'application.
 
-Le projet expose une API REST versionnée (`/api/v1`) construite avec **FastAPI**, persisté via **SQLAlchemy / SQLite**, conteneurisable avec **Docker Compose**. Un agent IA (OpenAI, Anthropic ou Groq) génère, à partir de chaque finding, une recommandation de correctif.
+Le projet expose une API REST versionnée (`/api/v1`) construite avec **FastAPI**, persisté via **SQLAlchemy / SQLite**, conteneurisable avec **Docker Compose**. Un agent IA (OpenAI, Anthropic, Groq ou NVIDIA NIM) génère, à partir de chaque finding, une recommandation de correctif.
 
 ---
 
@@ -36,7 +36,7 @@ Il détecte notamment :
 - des secrets codés en dur, des restes de debug et des concaténations SQL dangereuses dans le code ;
 - des dépendances vulnérables.
 
-Chaque finding sans recommandation est ensuite soumis à un LLM (OpenAI, Anthropic ou Groq) pour obtenir une recommandation de correctif. Si `LLM_API_KEY` n'est pas défini, les recommandations ne sont pas générées (elles restent disponibles sur les findings persistés).
+Chaque finding sans recommandation est ensuite soumis à un LLM (OpenAI, Anthropic, Groq ou NVIDIA NIM) pour obtenir une recommandation de correctif. Si `LLM_API_KEY` n'est pas défini, les recommandations ne sont pas générées (elles restent disponibles sur les findings persistés).
 
 **Stack technique :** Python 3.11, FastAPI, Uvicorn, SQLAlchemy, SQLite, Docker / Docker Compose.
 
@@ -69,7 +69,7 @@ Variables lues par `security_agent/config.py` (voir `.env.example` pour un modè
 |---|---|---|---|
 | `LOG_PATHS` | non | *(vide)* | Chemins des fichiers de logs à surveiller, séparés par des virgules |
 | `API_KEYS` | non | *(vide)* | Clés API acceptées, séparées par des virgules. Si vide, l'authentification est désactivée |
-| `LLM_PROVIDER` | non | `openai` | Fournisseur LLM : `openai`, `anthropic` ou `groq`. Tout autre valeur lève une erreur au démarrage |
+| `LLM_PROVIDER` | non | `openai` | Fournisseur LLM : `openai`, `anthropic`, `groq` ou `nvidia` (API NIM compatible OpenAI, `https://integrate.api.nvidia.com/v1`). Toute autre valeur lève une erreur au démarrage |
 | `LLM_API_KEY` | non | *(vide)* | Clé API du fournisseur ; sans elle, aucune recommandation LLM n'est générée |
 | `LLM_MODEL` | non | *(vide)* | Surcharge du modèle par défaut du fournisseur |
 | `DATABASE_URL` | non | `sqlite:///data/security_agent.db` | URL de la base de données SQLAlchemy |
