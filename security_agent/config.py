@@ -21,6 +21,8 @@ class Settings:
     database_url: str
     scan_interval_seconds: int = DEFAULT_SCAN_INTERVAL_SECONDS
     frontend_origins: list[str] | None = None
+    notification_webhook_url: str | None = None
+    retention_days: int = 0
 
 
 def _csv(value):
@@ -49,6 +51,19 @@ def _frontend_origins() -> list[str]:
     return origins
 
 
+def _retention_days() -> int:
+    raw = os.environ.get("RETENTION_DAYS")
+    if raw is None or raw == "":
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"invalid RETENTION_DAYS: {raw}") from None
+    if value < 0:
+        raise ValueError(f"invalid RETENTION_DAYS: {raw}")
+    return value
+
+
 def load_settings() -> Settings:
     provider = os.environ.get("LLM_PROVIDER", "openai")
     if provider not in VALID_PROVIDERS:
@@ -62,4 +77,6 @@ def load_settings() -> Settings:
         database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
         scan_interval_seconds=_scan_interval(),
         frontend_origins=_frontend_origins(),
+        notification_webhook_url=os.environ.get("NOTIFICATION_WEBHOOK_URL") or None,
+        retention_days=_retention_days(),
     )

@@ -3,7 +3,7 @@ import os
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, String, Text
@@ -38,6 +38,7 @@ class Finding(Base):
     details = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     owner_hash = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="new", server_default="new")
 
 
 class Recommendation(Base):
@@ -102,19 +103,32 @@ def get_engine():
     return _engine
 
 
-def _ensure_owner_hash_columns(engine) -> None:
-    """Ajoute owner_hash aux tables existantes, sans backfill ni suppression."""
+_LEGACY_COLUMNS = {
+    "projects": {"owner_hash": "VARCHAR NULL"},
+    "findings": {
+        "owner_hash": "VARCHAR NULL",
+        "status": "VARCHAR NOT NULL DEFAULT 'new'",
+    },
+}
+
+
+def _ensure_columns(engine) -> None:
+    """Ajoute les colonnes manquantes aux tables existantes, sans backfill ni suppression.
+
+    Idempotent : chaque colonne n'est ajoutée que si sqlalchemy.inspect ne la voit pas.
+    """
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
-    for table in ("projects", "findings"):
+    for table, expected in _LEGACY_COLUMNS.items():
         if table not in existing_tables:
             continue
         columns = {column["name"] for column in inspector.get_columns(table)}
-        if "owner_hash" not in columns:
-            with engine.begin() as connection:
-                connection.exec_driver_sql(
-                    f"ALTER TABLE {table} ADD COLUMN owner_hash VARCHAR NULL"
-                )
+        for name, ddl in expected.items():
+            if name not in columns:
+                with engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
+                    )
 
 
 def init_db():
@@ -123,7 +137,7 @@ def init_db():
         os.makedirs(os.path.dirname(os.path.abspath(url.database)), exist_ok=True)
     engine = get_engine()
     Base.metadata.create_all(engine)
-    _ensure_owner_hash_columns(engine)
+    _ensure_columns(engine)
 
 
 def _new_session():
@@ -206,6 +220,29 @@ def get_finding_by_id(
         session.close()
 
 
+def update_finding_status(
+    finding_id: int,
+    status: str,
+    owner_hash: Optional[str] = None,
+    is_admin: bool = False,
+) -> Optional[Finding]:
+    """Met à jour le statut d'un finding du locataire ; None si introuvable."""
+    session = _new_session()
+    try:
+        query = session.query(Finding).filter(Finding.id == finding_id)
+        if not is_admin:
+            query = query.filter(Finding.owner_hash == owner_hash)
+        finding = query.first()
+        if finding is None:
+            return None
+        finding.status = status
+        session.commit()
+        session.refresh(finding)
+        return finding
+    finally:
+        session.close()
+
+
 def get_findings(
     project_id: Optional[int] = None,
     owner_hash: Optional[str] = None,
@@ -219,6 +256,38 @@ def get_findings(
         if not is_admin:
             query = query.filter(Finding.owner_hash == owner_hash)
         return query.order_by(Finding.id).all()
+    finally:
+        session.close()
+
+
+def purge_old_findings(days: int) -> int:
+    """Supprime les findings plus vieux que `days` jours et leurs recommandations.
+
+    Retourne le nombre de findings supprimés ; `days <= 0` désactive la purge.
+    """
+    if days <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+    session = _new_session()
+    try:
+        old_ids = [
+            row[0]
+            for row in session.query(Finding.id)
+            .filter(Finding.created_at < cutoff)
+            .all()
+        ]
+        if not old_ids:
+            return 0
+        session.query(Recommendation).filter(
+            Recommendation.finding_id.in_(old_ids)
+        ).delete(synchronize_session=False)
+        deleted = (
+            session.query(Finding)
+            .filter(Finding.id.in_(old_ids))
+            .delete(synchronize_session=False)
+        )
+        session.commit()
+        return deleted
     finally:
         session.close()
 

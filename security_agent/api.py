@@ -17,7 +17,9 @@ from pydantic import BaseModel, Field
 from . import audit as audit_mod
 from . import collector as collector_mod
 from . import llm as llm_mod
+from . import notify as notify_mod
 from . import rules as rules_mod
+from . import sarif as sarif_mod
 from .auth import (
     SESSION_TTL_HOURS,
     generate_secret,
@@ -50,7 +52,9 @@ from .store import (
     get_recommendations,
     init_db,
     mark_invitation_used,
+    purge_old_findings,
     revoke_api_key,
+    update_finding_status,
 )
 
 _HTTP_CODE_TO_API_CODE = {
@@ -90,6 +94,13 @@ class RegisterBody(BaseModel):
 class LoginBody(BaseModel):
     email: str
     password: str
+
+
+class FindingUpdate(BaseModel):
+    status: str
+
+
+VALID_FINDING_STATUSES = {"new", "acknowledged", "resolved"}
 
 
 RATE_LIMIT_MAX = 5
@@ -213,6 +224,7 @@ def serialize_finding(finding) -> dict:
         "message": finding.message,
         "severity": finding.severity,
         "details": finding.details,
+        "status": finding.status,
     }
 
 
@@ -242,10 +254,10 @@ def _persist_finding(
     details,
     owner_hash,
     is_admin: bool,
-) -> None:
+):
     if _finding_exists(rule, project_id, source, line, owner_hash, is_admin):
-        return
-    add_finding(
+        return None
+    return add_finding(
         rule=rule,
         project_id=project_id,
         source=source,
@@ -265,7 +277,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.frontend_origins or [DEFAULT_FRONTEND_ORIGINS],
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["X-API-Key", "Authorization", "Content-Type"],
     )
 
@@ -482,12 +494,49 @@ def create_app() -> FastAPI:
         )
         return {"data": [serialize_finding(f) for f in findings], "meta": {"total": len(findings)}}
 
+    @app.get("/api/v1/findings/export")
+    def export_findings_endpoint(
+        format: str = "sarif", tenant: Tenant = Depends(require_api_key)
+    ):
+        if format != "sarif":
+            raise APIError(
+                status_code=422,
+                code="bad_request",
+                message=f"unsupported export format: {format}",
+            )
+        findings = get_findings(
+            owner_hash=tenant.owner_hash, is_admin=tenant.is_admin
+        )
+        return sarif_mod.build_sarif(findings)
+
     @app.get("/api/v1/findings/{finding_id}")
     def get_finding_endpoint(
         finding_id: int, tenant: Tenant = Depends(require_api_key)
     ):
         finding = get_finding_by_id(
             finding_id, owner_hash=tenant.owner_hash, is_admin=tenant.is_admin
+        )
+        if finding is None:
+            raise APIError(status_code=404, code="not_found", message=f"finding not found: {finding_id}")
+        return {"data": serialize_finding(finding)}
+
+    @app.patch("/api/v1/findings/{finding_id}")
+    def update_finding_endpoint(
+        finding_id: int,
+        payload: FindingUpdate = Body(...),
+        tenant: Tenant = Depends(require_api_key),
+    ):
+        if payload.status not in VALID_FINDING_STATUSES:
+            raise APIError(
+                status_code=422,
+                code="bad_request",
+                message=f"invalid status: {payload.status}",
+            )
+        finding = update_finding_status(
+            finding_id,
+            payload.status,
+            owner_hash=tenant.owner_hash,
+            is_admin=tenant.is_admin,
         )
         if finding is None:
             raise APIError(status_code=404, code="not_found", message=f"finding not found: {finding_id}")
@@ -500,15 +549,21 @@ def create_app() -> FastAPI:
         )
         return {"data": [serialize_recommendation(r) for r in recommendations]}
 
-    def _persist_scan_findings(tenant: Tenant) -> None:
+    def _persist_scan_findings(tenant: Tenant) -> list:
         settings = load_settings()
+        created = []
+
+        def _keep(finding):
+            if finding is not None:
+                created.append(finding)
+
         projects = get_all_projects(
             owner_hash=tenant.owner_hash, is_admin=tenant.is_admin
         )
         # Audit statique de chaque projet
         for project in projects:
             for m in audit_mod.scan_project(project.path):
-                _persist_finding(
+                _keep(_persist_finding(
                     m.rule,
                     project.id,
                     m.source,
@@ -519,7 +574,7 @@ def create_app() -> FastAPI:
                     {"source": m.source, "line": None, "snippet": m.snippet},
                     project.owner_hash,
                     tenant.is_admin,
-                )
+                ))
         # Collecte des logs et règles de triage
         own_paths = [p.path.rstrip("/") for p in projects]
         for path in settings.log_paths:
@@ -536,7 +591,7 @@ def create_app() -> FastAPI:
                 for i, line in enumerate(lg.lines):
                     m = rules_mod.match_line(line)
                     if m is not None and m.rule != "brute_force":
-                        _persist_finding(
+                        _keep(_persist_finding(
                             m.rule,
                             project_id,
                             lg.path,
@@ -547,7 +602,7 @@ def create_app() -> FastAPI:
                             {"source": lg.path, "line": i + 1, "snippet": line},
                             tenant.owner_hash,
                             tenant.is_admin,
-                        )
+                        ))
                 for m in rules_mod.brute_force_matches(lg.lines):
                     snippet = next((l for l in lg.lines if rules_mod._is_brute_trigger(l)), "")
                     details = {"source": lg.path, "line": None, "snippet": snippet}
@@ -555,7 +610,7 @@ def create_app() -> FastAPI:
                         details["account"] = m.account
                     if m.ip is not None:
                         details["ip"] = m.ip
-                    _persist_finding(
+                    _keep(_persist_finding(
                         m.rule,
                         project_id,
                         lg.path,
@@ -566,7 +621,8 @@ def create_app() -> FastAPI:
                         details,
                         owner,
                         tenant.is_admin,
-                    )
+                    ))
+        return created
 
     def _add_missing_recommendations(tenant: Tenant) -> None:
         settings = load_settings()
@@ -590,8 +646,19 @@ def create_app() -> FastAPI:
                 created += 1
 
     def _do_scan(tenant: Tenant) -> None:
-        _persist_scan_findings(tenant)
+        settings = load_settings()
+        if settings.retention_days > 0:
+            removed = purge_old_findings(settings.retention_days)
+            if removed:
+                print(
+                    f"retention: purged {removed} findings older than {settings.retention_days} days",
+                    file=sys.stderr,
+                )
+        created = _persist_scan_findings(tenant)
         _add_missing_recommendations(tenant)
+        if settings.notification_webhook_url:
+            high = [f for f in created if f.severity == "high"]
+            notify_mod.send_findings_webhook(settings.notification_webhook_url, high)
 
     def _scan_tick(tenant: Tenant, scan_fn=None) -> bool:
         state = app.state.scan_state

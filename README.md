@@ -54,6 +54,8 @@ Le code principal vit dans le package `security_agent/` :
 | `audit.py` | Audit statique du code source (`scan_project`) : secrets en dur, debug résiduel, concaténation SQL, audit des dépendances |
 | `llm.py` | Abstraction des fournisseurs LLM (`ask_llm`, `recommend_for_finding`) avec retries et timeout |
 | `store.py` | Persistance SQLAlchemy : modèles `Project`, `Finding`, `Recommendation` et CRUD |
+| `sarif.py` | Export SARIF 2.1.0 des findings (`build_sarif`) |
+| `notify.py` | Notification webhook best effort après scan (`send_findings_webhook`) |
 | `api.py` | Application FastAPI : routes `/api/v1`, authentification, orchestration du scan, enveloppes de réponse |
 | `main.py` | Point d'entrée : crée l'application (`app = create_app()`) |
 
@@ -74,6 +76,8 @@ Variables lues par `security_agent/config.py` (voir `.env.example` pour un modè
 | `LLM_MODEL` | non | *(vide)* | Surcharge du modèle par défaut du fournisseur |
 | `DATABASE_URL` | non | `sqlite:///data/security_agent.db` | URL de la base de données SQLAlchemy |
 | `SCAN_INTERVAL_SECONDS` | non | `300` | Intervalle du scan automatique en secondes ; `0` désactive la détection périodique |
+| `NOTIFICATION_WEBHOOK_URL` | non | *(vide)* | URL notifiée après un scan : un POST JSON des findings high nouveaux (5 s de timeout, une tentative, erreurs ignorées) |
+| `RETENTION_DAYS` | non | `0` | Purge à chaque scan des findings plus anciens que N jours (et de leurs recommandations) ; `0` désactive |
 
 Exemple (`.env`) :
 
@@ -85,6 +89,8 @@ LLM_API_KEY=sk-...
 LLM_MODEL=
 DATABASE_URL=sqlite:///data/security_agent.db
 SCAN_INTERVAL_SECONDS=300
+NOTIFICATION_WEBHOOK_URL=
+RETENTION_DAYS=0
 ```
 
 Le scan est **automatique** : une tâche de fond exécute la détection toutes les `SCAN_INTERVAL_SECONDS` (300 s par défaut) dès le démarrage du service. `POST /api/v1/scan` reste disponible pour forcer un scan immédiat. Un seul scan à la fois : si un scan est déjà en cours, la requête manuelle répond `409 scan_in_progress` et le tick automatique est sauté.
@@ -147,7 +153,9 @@ L'authentification s'applique à toutes les routes `/api/v1/*` si `API_KEYS` est
 | GET | `/api/v1/projects` | oui | Liste des projets | `200` — `{"data": [ ... ]}` |
 | POST | `/api/v1/projects` | oui | Enregistre un projet (chemin doit exister et être un répertoire) | `201` — `{"data": { ... }}` |
 | GET | `/api/v1/findings` | oui | Liste les findings | `200` — `{"data": [ ... ], "meta": {"total": N}}` |
+| GET | `/api/v1/findings/export?format=sarif` | oui | Exporte les findings visibles en document SARIF 2.1.0 (`format` par défaut : `sarif`) | `200` — document SARIF (`application/json`) ; `422 bad_request` si `format` ≠ `sarif` |
 | GET | `/api/v1/findings/{finding_id}` | oui | Retourne un finding par identifiant | `200` — `{"data": { ... }}` |
+| PATCH | `/api/v1/findings/{finding_id}` | oui | Change le statut d'un finding (`new`, `acknowledged`, `resolved`) : `{"status": "acknowledged"}` | `200` — `{"data": { ... }}` ; `422 bad_request` si statut invalide ; `404` si finding d'un autre locataire |
 | GET | `/api/v1/recommendations` | oui | Liste les recommandations | `200` — `{"data": [ ... ]}` |
 | GET | `/api/v1/scanner` | oui | État du scan périodique : activé, intervalle, dernier scan, statut et dernière erreur | `200` — `{"data": {"enabled": true, "interval_seconds": 300, "last_scan_at": "...", "last_status": "ok", "last_error": null}}` |
 | POST | `/api/v1/scan` | oui | Force un scan : audit statique des projets, collecte des logs de `LOG_PATHS`, persistance des findings (dédupliqués) puis génération des recommandations manquantes | `200` — `{"data": {"scanned_projects": [...], "findings_count": N, "recommendations_count": N}}` ; `409` — `{"error": {"code": "scan_in_progress", ...}}` ; `500` — `{"error": {"code": "scan_failed", ...}}` |
@@ -247,7 +255,7 @@ curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/api/v1/scan
 Champs des entités :
 
 - Projet : `id`, `path`, `name`.
-- Finding : `id`, `rule`, `project_id`, `source`, `line`, `snippet`, `message`, `severity`, `details`.
+- Finding : `id`, `rule`, `project_id`, `source`, `line`, `snippet`, `message`, `severity`, `details`, `status` (`new` par défaut).
 - Recommandation : `id`, `finding_id`, `content`.
 
 ---
@@ -331,7 +339,22 @@ Le service lance une boucle de fond au démarrage : après chaque intervalle `SC
 3. Persistance des findings, avec déduplication sur `(rule, project_id, source, line)`.
 4. Génération d'une recommandation pour chaque finding qui n'en a pas (via le LLM ; aucune recommandation si `LLM_API_KEY` est absent ou si le fournisseur est injoignable).
 
+En complément, à chaque scan :
+
+- si `RETENTION_DAYS` > 0, les findings plus anciens que N jours (et leurs recommandations) sont supprimés, et le nombre purgé est journalisé sur stderr ;
+- si `NOTIFICATION_WEBHOOK_URL` est défini, un unique POST JSON (`{"event": "security.findings", "high_count": N, "findings": [...]}`, findings high nouveaux, 50 max, timeout 5 s) est envoyé ; toute erreur réseau/HTTP est journalisée sur stderr sans faire échouer le scan.
+
 Le scan est idempotent : les findings déjà présents ne sont pas dupliqués. La première exécution automatique a lieu après un intervalle complet ; `POST /api/v1/scan` permet de déclencher immédiatement un scan.
+
+### Gate CI
+
+`scripts/security_gate.py` interroge `GET /findings` et échoue si un finding `high` n'est pas `resolved` :
+
+```bash
+API_KEY=<clé> python3 scripts/security_gate.py --api-url http://localhost:8000/api/v1
+```
+
+Codes de sortie : `0` (aucun high non résolu), `1` (au moins un high non résolu), `2` (erreur d'appel). La clé est lue dans la variable d'environnement `API_KEY`, jamais en argument.
 
 ---
 
@@ -344,7 +367,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API, le scan, le scan périodique, l'isolation multi-locataires, les comptes/sessions/clés API et les invitations (139 tests au 12 décembre 2026).
+`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API, le scan, le scan périodique, l'isolation multi-locataires, les comptes/sessions/clés API, les invitations, le statut des findings, l'export SARIF, les notifications webhook, la rétention et le gate CI (185 tests au 12 décembre 2026).
 
 ---
 
@@ -359,9 +382,13 @@ pytest
 │   ├── collector.py
 │   ├── audit.py
 │   ├── llm.py
+│   ├── notify.py
+│   ├── sarif.py
 │   ├── store.py
 │   ├── api.py
 │   └── main.py
+├── scripts/
+│   └── security_gate.py
 ├── tests/
 ├── Dockerfile
 ├── docker-compose.yml
