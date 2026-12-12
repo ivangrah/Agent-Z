@@ -1,7 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Lightbulb } from "lucide-react";
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  FileJson,
+  FileSpreadsheet,
+  Lightbulb,
+} from "lucide-react";
 import type { Finding, Recommendation } from "../api";
 import { severityClass, severityLabel, severityRank } from "../format";
+import {
+  downloadRecommendations,
+  globalExportFilename,
+  type ExportFormat,
+} from "../recommendationsExport";
 
 interface Props {
   recommendations: Recommendation[];
@@ -45,7 +57,24 @@ export default function Recommendations({
 
   // Groupes dépliés par défaut ; on ne stocke que ceux que l'utilisateur replie.
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const scrolledFor = useRef<number | null>(null);
+
+  function handleExport(format: ExportFormat) {
+    if (recommendations.length === 0) return;
+    const filename = globalExportFilename("recommendations", format);
+    const countLabel = `${recommendations.length} recommandation${
+      recommendations.length > 1 ? "s" : ""
+    }`;
+    try {
+      downloadRecommendations(recommendations, findings, filename, format);
+      setExportNotice(`Export ${format.toUpperCase()} téléchargé : ${filename} (${countLabel}).`);
+    } catch {
+      setExportNotice(
+        "L'export a échoué : le téléchargement est impossible dans ce navigateur.",
+      );
+    }
+  }
 
   function toggleGroup(findingId: number) {
     setCollapsed((previous) => {
@@ -87,6 +116,29 @@ export default function Recommendations({
             {groups.length} finding{groups.length > 1 ? "s" : ""} · actions proposées à partir des
             anomalies détectées.
           </p>
+          <p className="hint" role="status" aria-live="polite">
+            {exportNotice ?? ""}
+          </p>
+        </div>
+        <div className="view-actions">
+          <button
+            className="btn btn-secondary"
+            type="button"
+            onClick={() => handleExport("json")}
+            disabled={recommendations.length === 0}
+          >
+            <FileJson size={20} strokeWidth={2} aria-hidden="true" />
+            Télécharger tout (JSON)
+          </button>
+          <button
+            className="btn btn-secondary"
+            type="button"
+            onClick={() => handleExport("csv")}
+            disabled={recommendations.length === 0}
+          >
+            <FileSpreadsheet size={20} strokeWidth={2} aria-hidden="true" />
+            Télécharger tout (CSV)
+          </button>
         </div>
       </header>
 

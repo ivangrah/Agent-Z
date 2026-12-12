@@ -32,7 +32,8 @@ export function findingsJson(findings: Finding[]): string {
   return JSON.stringify(toExportRows(findings), null, 2);
 }
 
-function csvCell(value: unknown): string {
+/** Cellule CSV échappée (guillemets doublés, encadrement si nécessaire). */
+export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return "";
   const text = typeof value === "string" ? value : String(value);
   // Guillemets, virgules et retours à la ligne imposent d'encadrer la valeur ;

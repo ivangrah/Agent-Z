@@ -409,6 +409,8 @@ export default function App() {
         {visibleTab === "projects" && (
           <Projects
             projects={projects}
+            findings={findings}
+            recommendations={recommendations}
             loading={loading}
             onChanged={refreshAll}
             onUnauthorized={handleUnauthorized}

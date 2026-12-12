@@ -1,9 +1,36 @@
-import { useState, type FormEvent } from "react";
-import { AlertTriangle, Check, CheckCircle2, Copy, FolderPlus } from "lucide-react";
-import { api, ApiError, isUnauthorized, messageOf, type Project } from "../api";
+import { useMemo, useState, type FormEvent } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  FileJson,
+  FolderPlus,
+  Lightbulb,
+} from "lucide-react";
+import {
+  api,
+  ApiError,
+  isUnauthorized,
+  messageOf,
+  type Finding,
+  type Project,
+  type Recommendation,
+} from "../api";
+import { downloadTextFile, findingsJson } from "../findingsExport";
+import {
+  downloadRecommendations,
+  findingCountsByProject,
+  findingsForProject,
+  projectExportFilename,
+  recommendationCountsByProject,
+  recommendationsForProject,
+} from "../recommendationsExport";
 
 interface Props {
   projects: Project[];
+  findings: Finding[];
+  recommendations: Recommendation[];
   loading: boolean;
   onChanged: () => void | Promise<void>;
   onUnauthorized: () => void;
@@ -22,7 +49,14 @@ function projectErrorMessage(cause: unknown): string {
   return messageOf(cause);
 }
 
-export default function Projects({ projects, loading, onChanged, onUnauthorized }: Props) {
+export default function Projects({
+  projects,
+  findings,
+  recommendations,
+  loading,
+  onChanged,
+  onUnauthorized,
+}: Props) {
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,6 +64,15 @@ export default function Projects({ projects, loading, onChanged, onUnauthorized 
   const [success, setSuccess] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<{ projectId: number; text: string } | null>(
+    null,
+  );
+
+  const findingCounts = useMemo(() => findingCountsByProject(findings), [findings]);
+  const recommendationCounts = useMemo(
+    () => recommendationCountsByProject(recommendations, findings),
+    [recommendations, findings],
+  );
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -66,6 +109,54 @@ export default function Projects({ projects, loading, onChanged, onUnauthorized 
     } catch {
       setCopiedId(null);
       setCopyError("Copie automatique impossible : sélectionnez le chemin pour le copier.");
+    }
+  }
+
+  function handleExportFindings(project: Project) {
+    const projectFindings = findingsForProject(findings, project.id);
+    if (projectFindings.length === 0) return;
+    const filename = projectExportFilename("findings", project, "json");
+    const countLabel = `${projectFindings.length} finding${projectFindings.length > 1 ? "s" : ""}`;
+    try {
+      downloadTextFile(
+        filename,
+        findingsJson(projectFindings),
+        "application/json;charset=utf-8",
+      );
+      setExportNotice({
+        projectId: project.id,
+        text: `Export JSON téléchargé : ${filename} (${countLabel}).`,
+      });
+    } catch {
+      setExportNotice({
+        projectId: project.id,
+        text: "L'export a échoué : le téléchargement est impossible dans ce navigateur.",
+      });
+    }
+  }
+
+  function handleExportRecommendations(project: Project) {
+    const projectRecommendations = recommendationsForProject(
+      recommendations,
+      findings,
+      project.id,
+    );
+    if (projectRecommendations.length === 0) return;
+    const filename = projectExportFilename("recommendations", project, "json");
+    const countLabel = `${projectRecommendations.length} recommandation${
+      projectRecommendations.length > 1 ? "s" : ""
+    }`;
+    try {
+      downloadRecommendations(projectRecommendations, findings, filename, "json");
+      setExportNotice({
+        projectId: project.id,
+        text: `Export JSON téléchargé : ${filename} (${countLabel}).`,
+      });
+    } catch {
+      setExportNotice({
+        projectId: project.id,
+        text: "L'export a échoué : le téléchargement est impossible dans ce navigateur.",
+      });
     }
   }
 
@@ -148,29 +239,86 @@ export default function Projects({ projects, loading, onChanged, onUnauthorized 
         ) : (
           <>
             <ul className="item-list">
-              {projects.map((project) => (
-                <li className="card item" key={project.id}>
-                  <div className="item-main">
-                    <h3 className="wrap">{project.name ?? `Projet #${project.id}`}</h3>
-                    <code className="wrap" title={project.path}>
-                      {project.path}
-                    </code>
-                  </div>
-                  <button
-                    className="btn btn-secondary"
-                    type="button"
-                    onClick={() => void handleCopy(project)}
-                    aria-label={`Copier le chemin de ${project.name ?? `projet #${project.id}`}`}
-                  >
-                    {copiedId === project.id ? (
-                      <Check size={20} strokeWidth={2} aria-hidden="true" />
-                    ) : (
-                      <Copy size={20} strokeWidth={2} aria-hidden="true" />
-                    )}
-                    {copiedId === project.id ? "Copié" : "Copier le chemin"}
-                  </button>
-                </li>
-              ))}
+              {projects.map((project) => {
+                const label = project.name ?? `projet #${project.id}`;
+                const findingCount = findingCounts.get(project.id) ?? 0;
+                const recommendationCount = recommendationCounts.get(project.id) ?? 0;
+                const hintId = `project-export-hint-${project.id}`;
+                const disabledReason = [
+                  findingCount === 0 ? "Aucun finding à exporter." : null,
+                  recommendationCount === 0 ? "Aucune recommandation à exporter." : null,
+                ]
+                  .filter((reason): reason is string => reason !== null)
+                  .join(" ");
+                return (
+                  <li className="card item" key={project.id}>
+                    <div className="item-main">
+                      <h3 className="wrap">{project.name ?? `Projet #${project.id}`}</h3>
+                      <code className="wrap" title={project.path}>
+                        {project.path}
+                      </code>
+                    </div>
+                    <button
+                      className="btn btn-secondary"
+                      type="button"
+                      onClick={() => void handleCopy(project)}
+                      aria-label={`Copier le chemin de ${project.name ?? `projet #${project.id}`}`}
+                    >
+                      {copiedId === project.id ? (
+                        <Check size={20} strokeWidth={2} aria-hidden="true" />
+                      ) : (
+                        <Copy size={20} strokeWidth={2} aria-hidden="true" />
+                      )}
+                      {copiedId === project.id ? "Copié" : "Copier le chemin"}
+                    </button>
+                    <div className="project-exports">
+                      <div className="view-actions">
+                        <button
+                          className="btn btn-secondary"
+                          type="button"
+                          onClick={() => handleExportFindings(project)}
+                          disabled={findingCount === 0}
+                          aria-label={`Télécharger les findings de ${label} au format JSON`}
+                          aria-describedby={findingCount === 0 ? hintId : undefined}
+                          title={findingCount === 0 ? "Aucun finding pour ce projet" : undefined}
+                        >
+                          <FileJson size={20} strokeWidth={2} aria-hidden="true" />
+                          Télécharger findings
+                        </button>
+                        <button
+                          className="btn btn-secondary"
+                          type="button"
+                          onClick={() => handleExportRecommendations(project)}
+                          disabled={recommendationCount === 0}
+                          aria-label={`Télécharger les recommandations de ${label} au format JSON`}
+                          aria-describedby={
+                            recommendationCount === 0 ? hintId : undefined
+                          }
+                          title={
+                            recommendationCount === 0
+                              ? "Aucune recommandation pour ce projet"
+                              : undefined
+                          }
+                        >
+                          <Lightbulb size={20} strokeWidth={2} aria-hidden="true" />
+                          Télécharger recommandations
+                        </button>
+                      </div>
+                      <p className="hint" id={hintId}>
+                        {findingCount} finding{findingCount > 1 ? "s" : ""} ·{" "}
+                        {recommendationCount} recommandation
+                        {recommendationCount > 1 ? "s" : ""}
+                        {disabledReason !== "" ? ` · ${disabledReason}` : ""}
+                      </p>
+                      {exportNotice !== null && exportNotice.projectId === project.id && (
+                        <p className="hint" role="status" aria-live="polite">
+                          {exportNotice.text}
+                        </p>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
             <p className="hint" role="status" aria-live="polite">
               {copyStatus}
