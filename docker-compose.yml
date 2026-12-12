@@ -5,6 +5,7 @@ services:
       - "8000:8000"
     volumes:
       - ./data:/data
+      - /var/log/nginx:/var/log/nginx:ro
     restart: unless-stopped
     env_file: .env
     environment:
