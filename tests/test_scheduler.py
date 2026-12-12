@@ -70,14 +70,17 @@ def test_periodic_scan_skips_tick_when_manual_scan_holds_lock(monkeypatch):
             assert c.get("/api/v1/scanner").json()["data"]["last_scan_at"] is None
 
 
-def test_scan_endpoint_returns_500_envelope_when_scan_fails(monkeypatch):
+def test_scan_endpoint_returns_500_envelope_when_scan_fails(monkeypatch, tmp_path):
     _clean_env(monkeypatch)
-    app = create_app()
+    from security_agent import audit, store
 
-    def failing():
+    store.add_project(str(tmp_path))
+
+    def failing(path):
         raise RuntimeError("boom")
 
-    app.state.run_scan = failing
+    monkeypatch.setattr(audit, "scan_project", failing)
+    app = create_app()
     c = TestClient(app)
     r = c.post("/api/v1/scan")
     assert r.status_code == 500
@@ -85,23 +88,25 @@ def test_scan_endpoint_returns_500_envelope_when_scan_fails(monkeypatch):
     assert "boom" not in r.text
 
 
-def test_scan_tick_records_error_then_recovers(monkeypatch):
+def test_scan_tick_records_error_then_recovers(monkeypatch, tmp_path):
     _clean_env(monkeypatch)
-    app = create_app()
-    calls = {"n": 0}
+    from security_agent import audit, store
 
-    def failing():
-        calls["n"] += 1
+    store.add_project(str(tmp_path))
+    real_scan_project = audit.scan_project
+
+    def failing(path):
         raise RuntimeError("boom")
 
-    app.state.run_scan = failing
+    monkeypatch.setattr(audit, "scan_project", failing)
+    app = create_app()
     app.state.scan_tick()
     state = app.state.scan_state
     assert state["last_status"] == "error"
     assert "boom" in state["last_error"]
     assert not app.state.scan_lock.locked()
 
-    app.state.run_scan = lambda: calls.__setitem__("ok", calls["n"] + 1)
+    monkeypatch.setattr(audit, "scan_project", real_scan_project)
     app.state.scan_tick()
     assert state["last_status"] == "ok"
     assert state["last_error"] is None

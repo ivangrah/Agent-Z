@@ -8,6 +8,8 @@ VALID_PROVIDERS = {"openai", "anthropic", "groq", "nvidia"}
 
 DEFAULT_SCAN_INTERVAL_SECONDS = 300
 
+DEFAULT_FRONTEND_ORIGINS = "http://localhost:5173"
+
 
 @dataclass
 class Settings:
@@ -18,6 +20,7 @@ class Settings:
     llm_model: str | None
     database_url: str
     scan_interval_seconds: int = DEFAULT_SCAN_INTERVAL_SECONDS
+    frontend_origins: list[str] | None = None
 
 
 def _csv(value):
@@ -39,6 +42,13 @@ def _scan_interval() -> int:
     return value
 
 
+def _frontend_origins() -> list[str]:
+    origins = _csv(os.environ.get("FRONTEND_ORIGINS", DEFAULT_FRONTEND_ORIGINS))
+    if "*" in origins:
+        raise ValueError("FRONTEND_ORIGINS must not contain '*'")
+    return origins
+
+
 def load_settings() -> Settings:
     provider = os.environ.get("LLM_PROVIDER", "openai")
     if provider not in VALID_PROVIDERS:
@@ -51,4 +61,5 @@ def load_settings() -> Settings:
         llm_model=os.environ.get("LLM_MODEL") or None,
         database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
         scan_interval_seconds=_scan_interval(),
+        frontend_origins=_frontend_origins(),
     )

@@ -68,7 +68,7 @@ Variables lues par `security_agent/config.py` (voir `.env.example` pour un modè
 | Variable | Obligatoire | Défaut | Description |
 |---|---|---|---|
 | `LOG_PATHS` | non | *(vide)* | Chemins des fichiers de logs à surveiller, séparés par des virgules |
-| `API_KEYS` | non | *(vide)* | Clés API acceptées, séparées par des virgules. Si vide, l'authentification est désactivée |
+| `API_KEYS` | non | *(vide)* | Clés API d'environnement acceptées, séparées par des virgules (la première = admin). L'authentification n'est désactivée que si aucune clé n'est configurée ET qu'aucun compte n'existe en base |
 | `LLM_PROVIDER` | non | `openai` | Fournisseur LLM : `openai`, `anthropic`, `groq` ou `nvidia` (API NIM compatible OpenAI, `https://integrate.api.nvidia.com/v1`). Toute autre valeur lève une erreur au démarrage |
 | `LLM_API_KEY` | non | *(vide)* | Clé API du fournisseur ; sans elle, aucune recommandation LLM n'est générée |
 | `LLM_MODEL` | non | *(vide)* | Surcharge du modèle par défaut du fournisseur |
@@ -79,7 +79,7 @@ Exemple (`.env`) :
 
 ```dotenv
 LOG_PATHS=/var/log/app1.log,/var/log/app2.log
-API_KEYS=secret1,secret2
+API_KEYS=<clé-générée-localement>
 LLM_PROVIDER=openai
 LLM_API_KEY=sk-...
 LLM_MODEL=
@@ -151,6 +151,15 @@ L'authentification s'applique à toutes les routes `/api/v1/*` si `API_KEYS` est
 | GET | `/api/v1/recommendations` | oui | Liste les recommandations | `200` — `{"data": [ ... ]}` |
 | GET | `/api/v1/scanner` | oui | État du scan périodique : activé, intervalle, dernier scan, statut et dernière erreur | `200` — `{"data": {"enabled": true, "interval_seconds": 300, "last_scan_at": "...", "last_status": "ok", "last_error": null}}` |
 | POST | `/api/v1/scan` | oui | Force un scan : audit statique des projets, collecte des logs de `LOG_PATHS`, persistance des findings (dédupliqués) puis génération des recommandations manquantes | `200` — `{"data": {"scanned_projects": [...], "findings_count": N, "recommendations_count": N}}` ; `409` — `{"error": {"code": "scan_in_progress", ...}}` ; `500` — `{"error": {"code": "scan_failed", ...}}` |
+| POST | `/api/v1/auth/register` | non | Inscription sur invitation : la clé API n'est affichée qu'une fois | `201` ; `409 duplicate` ; `410 invitation_invalid` |
+| POST | `/api/v1/auth/login` | non | Connexion console (email + mot de passe) | `200` — `session_token` ; `401` ; `429 rate_limit_exceeded` |
+| POST | `/api/v1/auth/logout` | session | Révoque la session courante | `204` |
+| GET | `/api/v1/auth/me` | oui | Compte courant et rôle du locataire | `200` |
+| GET | `/api/v1/keys` | compte | Liste ses clés API (métadonnées seules, jamais la clé) | `200` |
+| POST | `/api/v1/keys` | compte | Crée une clé API (affichée une seule fois) | `201` ; `403` pour une clé d'environnement sans compte |
+| DELETE | `/api/v1/keys/{key_id}` | compte | Révoque une clé | `204` ; `404` si elle appartient à un autre compte |
+| POST | `/api/v1/invitations` | admin | Crée une invitation (code affiché une seule fois) | `201` ; `403` si non admin |
+| GET | `/api/v1/invitations` | admin | Liste les invitations (sans le code) | `200` ; `403` si non admin |
 | `*` | `/api/v1/{full_path:path}` | — | Route inconnue | `404` — `{"error": {"code": "not_found", "message": "route not found: /..."}}` |
 
 ### Exemples
@@ -168,7 +177,7 @@ curl -i http://localhost:8000/api/v1/status
 `GET /api/v1/projects` avec authentification :
 
 ```bash
-curl -H "X-API-Key: secret1" http://localhost:8000/api/v1/projects
+curl -H "X-API-Key: $API_KEY" http://localhost:8000/api/v1/projects
 ```
 
 ```json
@@ -179,7 +188,7 @@ curl -H "X-API-Key: secret1" http://localhost:8000/api/v1/projects
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/projects \
-  -H "X-API-Key: secret1" -H "Content-Type: application/json" \
+  -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
   -d '{"path": "/srv/app", "name": "mon-app"}'
 ```
 
@@ -228,7 +237,7 @@ Erreurs possibles sur `POST /api/v1/projects` :
 `POST /api/v1/scan` (aucun corps requis) :
 
 ```bash
-curl -X POST -H "X-API-Key: secret1" http://localhost:8000/api/v1/scan
+curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/api/v1/scan
 ```
 
 ```json
@@ -240,6 +249,52 @@ Champs des entités :
 - Projet : `id`, `path`, `name`.
 - Finding : `id`, `rule`, `project_id`, `source`, `line`, `snippet`, `message`, `severity`, `details`.
 - Recommandation : `id`, `finding_id`, `content`.
+
+---
+
+## Comptes, sessions et clés API
+
+L'accès peut se faire de trois façons :
+
+| Mode | En-tête | Usage |
+|---|---|---|
+| Clé d'environnement | `X-API-Key: <clé>` (ou `Authorization: Bearer <clé>`) | Clés de `API_KEYS` ; la **première** est admin |
+| Clé de compte | `X-API-Key: <clé>` | Clé créée via `POST /api/v1/keys` |
+| Session console | `Authorization: Bearer <session_token>` | Connexion email/mot de passe, valable 8 h |
+
+- **Isolation** : chaque clé ou session est un locataire. Un locataire ne voit que ses projets, findings et recommandations ; une ressource d'autrui renvoie `404`. L'admin voit tout. Les données sans propriétaire (legacy) ne sont visibles que par l'admin.
+- **Inscription sur invitation** : l'admin crée un code (`POST /api/v1/invitations`), le client s'inscrit (`POST /api/v1/auth/register`) et reçoit sa clé API, affichée **une seule fois**.
+- **Secrets** : mots de passe hachés avec scrypt ; clés, sessions et invitations stockées en SHA-256 uniquement. Rien n'est renvoyé en clair après la création.
+- **Rate limiting** : 5 tentatives par minute et par IP sur `auth/register` et `auth/login` (`429 rate_limit_exceeded`).
+- **Révocation** : `DELETE /api/v1/keys/{key_id}` ; une clé révoquée répond `401`.
+
+Parcours typique :
+
+```bash
+# 1. L'admin crée une invitation (clé admin)
+curl -X POST http://localhost:8000/api/v1/invitations \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" -d '{}'
+# → {"data": {"invitation_code": "...", "expires_at": "..."}}
+
+# 2. Le client s'inscrit (la clé n'est affichée qu'une fois)
+curl -X POST http://localhost:8000/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email": "client@example.com", "password": "motdepasse-solide", "invitation_code": "<code>"}'
+
+# 3. Connexion console
+curl -X POST http://localhost:8000/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email": "client@example.com", "password": "motdepasse-solide"}'
+# → {"data": {"session_token": "...", "expires_at": "...", "account": {...}}}
+
+# 4. Gestion des clés (session ou clé)
+curl -H "Authorization: Bearer $SESSION" http://localhost:8000/api/v1/keys
+curl -X POST -H "Authorization: Bearer $SESSION" -H "Content-Type: application/json" \
+  -d '{"label": "ci"}' http://localhost:8000/api/v1/keys
+curl -X DELETE -H "Authorization: Bearer $SESSION" http://localhost:8000/api/v1/keys/2
+```
+
+La **console web** (`frontend/`, React + Vite) propose la connexion, l'inscription sur invitation, l'affichage unique de la clé, les vues projets/findings/recommandations, « Mes clés » et la zone admin d'invitations. Lancement : `cd frontend && npm install && npm run dev` (port 5173) ; l'API doit tourner sur le port 8000 et `FRONTEND_ORIGINS` doit contenir l'origine du frontend.
 
 ---
 
@@ -289,7 +344,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API, le scan et le scan périodique (87 tests au 12 décembre 2026).
+`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API, le scan, le scan périodique, l'isolation multi-locataires, les comptes/sessions/clés API et les invitations (139 tests au 12 décembre 2026).
 
 ---
 

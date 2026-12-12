@@ -12,7 +12,7 @@ BASE_URLS = {
 DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-4-5",
-    "groq": "llama-3.3-70b",
+    "groq": "openai/gpt-oss-120b",
     "nvidia": "nvidia/llama-3.1-70b-instruct",
 }
 

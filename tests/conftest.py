@@ -13,7 +13,7 @@ def reset_store_db():
     from sqlalchemy.orm import sessionmaker
     Session = sessionmaker(bind=store.get_engine())
     s = Session()
-    for model in (store.Finding, store.Recommendation, store.Project):
+    for model in (store.Invitation, store.Session, store.ApiKey, store.Account, store.Finding, store.Recommendation, store.Project):
         s.query(model).delete()
     s.commit()
     s.close()

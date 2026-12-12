@@ -81,3 +81,18 @@ def test_scan_brute_force_details_include_account_ip(tmp_path, monkeypatch):
     assert f.details is not None
     assert f.details.get("account") == "admin"
     assert f.details.get("ip") == "10.0.0.1"
+
+
+def test_scan_caps_recommendations_per_scan(monkeypatch):
+    from fastapi.testclient import TestClient
+    from security_agent import store
+    import security_agent.llm as llm_mod
+    from security_agent.api import create_app
+
+    monkeypatch.setenv("LOG_PATHS", "")
+    for _ in range(25):
+        store.add_finding("r", None, "s", None, "sn", "m", "medium", {})
+    monkeypatch.setattr(llm_mod, "recommend_for_finding", lambda f, s: "rec")
+    c = TestClient(create_app())
+    data = c.post("/api/v1/scan").json()["data"]
+    assert data["recommendations_count"] == 20
