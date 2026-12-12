@@ -1,0 +1,309 @@
+# Agent IA de Sécurité
+
+**Agent IA de sécurité 24/7** — service de détection et de recommandations de sécurité pour code source et logs d'application.
+
+Le projet expose une API REST versionnée (`/api/v1`) construite avec **FastAPI**, persisté via **SQLAlchemy / SQLite**, conteneurisable avec **Docker Compose**. Un agent IA (OpenAI, Anthropic ou Groq) génère, à partir de chaque finding, une recommandation de correctif.
+
+---
+
+## Sommaire
+
+1. [Présentation et cas d'usage](#présentation-et-cas-dutilisation)
+2. [Architecture et modules](#architecture-et-modules)
+3. [Configuration et variables d'environnement](#configuration-et-variables-denvironnement)
+4. [Démarrage rapide](#démarrage-rapide)
+5. [Référence de l'API REST](#référence-de-lapi-rest)
+6. [Règles de détection et scan](#règles-de-détection-et-scan)
+7. [Lancement des tests](#lancement-des-tests)
+8. [Structure du projet](#structure-du-projet)
+
+---
+
+## Présentation et cas d'usage
+
+L'agent de sécurité surveille en continu (24/7) trois sources d'information :
+
+- **le code source** des projets enregistrés (audit statique) ;
+- **les logs applicatifs** (chemins listés dans `LOG_PATHS`) ;
+- **les dépendances** (audit via `pip-audit` / `npm audit` lorsque les outils sont disponibles).
+
+Il détecte notamment :
+
+- des tentatives de force brute (`brute_force`) ;
+- des injections SQL (`sql_injection`) ;
+- des tokens invalides ou expirés (`invalid_token`) ;
+- des fuites d'information (`info_leak`) ;
+- des secrets codés en dur, des restes de debug et des concaténations SQL dangereuses dans le code ;
+- des dépendances vulnérables.
+
+Chaque finding sans recommandation est ensuite soumis à un LLM (OpenAI, Anthropic ou Groq) pour obtenir une recommandation de correctif. Si `LLM_API_KEY` n'est pas défini, les recommandations ne sont pas générées (elles restent disponibles sur les findings persistés).
+
+**Stack technique :** Python 3.11, FastAPI, Uvicorn, SQLAlchemy, SQLite, Docker / Docker Compose.
+
+---
+
+## Architecture et modules
+
+Le code principal vit dans le package `security_agent/` :
+
+| Module | Rôle |
+|---|---|
+| `config.py` | Chargement des variables d'environnement (`Settings`, `load_settings`) ; validation du fournisseur LLM |
+| `rules.py` | Règles de détection par ligne de log (`match_line`) et détection de force brute sur fenêtre glissante (`brute_force_matches`) |
+| `collector.py` | Lecture des fichiers de logs (`collect_log_files`) et rattachement des logs à un projet (par préfixe de chemin) |
+| `audit.py` | Audit statique du code source (`scan_project`) : secrets en dur, debug résiduel, concaténation SQL, audit des dépendances |
+| `llm.py` | Abstraction des fournisseurs LLM (`ask_llm`, `recommend_for_finding`) avec retries et timeout |
+| `store.py` | Persistance SQLAlchemy : modèles `Project`, `Finding`, `Recommendation` et CRUD |
+| `api.py` | Application FastAPI : routes `/api/v1`, authentification, orchestration du scan, enveloppes de réponse |
+| `main.py` | Point d'entrée : crée l'application (`app = create_app()`) |
+
+L'application est construite via la fabrique `create_app()` (voir `security_agent/api.py`), qui initialise aussi la base de données (`init_db()`).
+
+---
+
+## Configuration et variables d'environnement
+
+Variables lues par `security_agent/config.py` (voir `.env.example` pour un modèle) :
+
+| Variable | Obligatoire | Défaut | Description |
+|---|---|---|---|
+| `LOG_PATHS` | non | *(vide)* | Chemins des fichiers de logs à surveiller, séparés par des virgules |
+| `API_KEYS` | non | *(vide)* | Clés API acceptées, séparées par des virgules. Si vide, l'authentification est désactivée |
+| `LLM_PROVIDER` | non | `openai` | Fournisseur LLM : `openai`, `anthropic` ou `groq`. Tout autre valeur lève une erreur au démarrage |
+| `LLM_API_KEY` | non | *(vide)* | Clé API du fournisseur ; sans elle, aucune recommandation LLM n'est générée |
+| `LLM_MODEL` | non | *(vide)* | Surcharge du modèle par défaut du fournisseur |
+| `DATABASE_URL` | non | `sqlite:///data/security_agent.db` | URL de la base de données SQLAlchemy |
+
+Exemple (`.env`) :
+
+```dotenv
+LOG_PATHS=/var/log/app1.log,/var/log/app2.log
+API_KEYS=secret1,secret2
+LLM_PROVIDER=openai
+LLM_API_KEY=sk-...
+LLM_MODEL=
+DATABASE_URL=sqlite:///data/security_agent.db
+```
+
+Le `DATABASE_URL` par défaut place la base dans `/data` (monté dans le conteneur par Docker Compose).
+
+---
+
+## Démarrage rapide
+
+### Local (sans Docker)
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn security_agent.main:app --host 0.0.0.0 --port 8000
+```
+
+L'API est alors disponible sur `http://localhost:8000` (`/api/v1/...`). Copiez `.env.example` en `.env` et renseignez les variables si nécessaire.
+
+### Conteneurisé (Docker Compose)
+
+```bash
+cp .env.example .env   # puis renseigner les valeurs
+docker compose up --build
+```
+
+Le service `security-agent` écoute sur le port `8000` (exposition `8000:8000`), monte `./data` sur `/data`, charge le fichier `.env` (`env_file: .env`) et redémarre automatiquement en cas de crash (`restart: unless-stopped`). Le serveur lancé dans le conteneur est `uvicorn security_agent.main:app --host 0.0.0.0 --port 8000`.
+
+---
+
+## Référence de l'API REST
+
+Toutes les routes sont sous le préfixe `/api/v1`.
+
+### Enveloppes
+
+- Succès : `{"data": ...}` (les erreurs sont enveloppées de façon homogène).
+- Erreur : `{"error": {"code": "...", "message": "..."}}`.
+
+Codes d'erreur :
+
+| Code | HTTP | Signification |
+|---|---|---|
+| `bad_request` | 400 / 422 | Requête invalide ou payload invalide (y compris les erreurs de validation Pydantic → 422) |
+| `unauthorized` | 401 | Clé API manquante ou invalide |
+| `not_found` | 404 | Ressource ou route introuvable |
+| `duplicate` | 409 | Doublon (chemin ou nom de projet) |
+| `path_not_found` | 400 | Le chemin indiqué n'existe pas |
+| `not_a_directory` | 400 | Le chemin indiqué n'est pas un répertoire |
+
+L'authentification s'applique à toutes les routes `/api/v1/*` si `API_KEYS` est défini. La clé est fournie via l'en-tête `X-API-Key` ou via `Authorization: Bearer <clé>`. Si aucune clé n'est configurée, l'authentification est désactivée.
+
+### Routes
+
+| Méthode | Route | Auth | Description | Succès |
+|---|---|---|---|---|
+| GET | `/api/v1/status` | oui (si `API_KEYS`) | Statut du service | `200` — `{"data": {"status": "ok", "version": "1.0.0"}}` |
+| GET | `/api/v1/projects` | oui | Liste des projets | `200` — `{"data": [ ... ]}` |
+| POST | `/api/v1/projects` | oui | Enregistre un projet (chemin doit exister et être un répertoire) | `201` — `{"data": { ... }}` |
+| GET | `/api/v1/findings` | oui | Liste les findings | `200` — `{"data": [ ... ], "meta": {"total": N}}` |
+| GET | `/api/v1/findings/{finding_id}` | oui | Retourne un finding par identifiant | `200` — `{"data": { ... }}` |
+| GET | `/api/v1/recommendations` | oui | Liste les recommandations | `200` — `{"data": [ ... ]}` |
+| POST | `/api/v1/scan` | oui | Exécute le scan : audit statique des projets, collecte des logs de `LOG_PATHS`, persistance des findings (dédupliqués) puis génération des recommandations manquantes | `200` — `{"data": {"scanned_projects": [...], "findings_count": N, "recommendations_count": N}}` |
+| `*` | `/api/v1/{full_path:path}` | — | Route inconnue | `404` — `{"error": {"code": "not_found", "message": "route not found: /..."}}` |
+
+### Exemples
+
+`GET /api/v1/status` (sans clé configurée) :
+
+```bash
+curl -i http://localhost:8000/api/v1/status
+```
+
+```json
+{"data": {"status": "ok", "version": "1.0.0"}}
+```
+
+`GET /api/v1/projects` avec authentification :
+
+```bash
+curl -H "X-API-Key: secret1" http://localhost:8000/api/v1/projects
+```
+
+```json
+{"data": [{"id": 1, "path": "/srv/app", "name": "mon-app"}]}
+```
+
+`POST /api/v1/projects` :
+
+```bash
+curl -X POST http://localhost:8000/api/v1/projects \
+  -H "X-API-Key: secret1" -H "Content-Type: application/json" \
+  -d '{"path": "/srv/app", "name": "mon-app"}'
+```
+
+```json
+{"data": {"id": 1, "path": "/srv/app", "name": "mon-app"}}
+```
+
+Erreurs possibles sur `POST /api/v1/projects` :
+
+```json
+{"error": {"code": "path_not_found", "message": "path does not exist: /nope"}}
+```
+
+```json
+{"error": {"code": "not_a_directory", "message": "path is not a directory: /nope/f.txt"}}
+```
+
+```json
+{"error": {"code": "duplicate", "message": "project path already registered: /srv/app"}}
+```
+
+`GET /api/v1/findings` :
+
+```json
+{"data": [{"id": 1, "rule": "sql_injection", "project_id": null, "source": "app.log", "line": null, "snippet": "SELECT * FROM t UNION SELECT password FROM users", "message": "sql_injection detected: ...", "severity": "high", "details": {}}], "meta": {"total": 1}}
+```
+
+`GET /api/v1/findings/1` :
+
+```json
+{"data": {"id": 1, "rule": "sql_injection", "project_id": null, "source": "app.log", "line": null, "snippet": "SELECT * FROM t UNION SELECT password FROM users", "message": "sql_injection detected: ...", "severity": "high", "details": {}}}
+```
+
+`GET /api/v1/findings/99999` (introuvable) :
+
+```json
+{"error": {"code": "not_found", "message": "finding not found: 99999"}}
+```
+
+`GET /api/v1/recommendations` :
+
+```json
+{"data": [{"id": 1, "finding_id": 1, "content": "Utiliser des requêtes paramétrées plutôt qu'un concaténation SQL."}]}
+```
+
+`POST /api/v1/scan` (aucun corps requis) :
+
+```bash
+curl -X POST -H "X-API-Key: secret1" http://localhost:8000/api/v1/scan
+```
+
+```json
+{"data": {"scanned_projects": ["/srv/app"], "findings_count": 4, "recommendations_count": 0}}
+```
+
+Champs des entités :
+
+- Projet : `id`, `path`, `name`.
+- Finding : `id`, `rule`, `project_id`, `source`, `line`, `snippet`, `message`, `severity`, `details`.
+- Recommandation : `id`, `finding_id`, `content`.
+
+---
+
+## Règles de détection et scan
+
+### Règles de logs (module `rules.py`)
+
+| Règle | Sévérité | Déclencheur |
+|---|---|---|
+| `brute_force` | high | Ligne contenant un trigger (`401`, `Unauthorized`, `Invalid credentials`) **et** un autre critère textuel ; ou groupe de ≥ 5 échecs pour le même compte/IP dans une fenêtre glissante de 5 minutes |
+| `sql_injection` | high | Contient `UNION SELECT`, `' OR '1'='1`, `' OR 1=1` ou `'; --` |
+| `invalid_token` | medium | Regex `token` suivi de `invalid` ou `expired` |
+| `info_leak` | medium | Contient `Traceback` ou `Exception` |
+
+Priorité lorsqu'une même ligne déclenche plusieurs règles : `brute_force` > `sql_injection` > `invalid_token` > `info_leak` (une seule règle par ligne). Le compte est extrait via `user=`, `account: ` ou `token: ` ; l'IP via `ip=` ou `ip: `.
+
+### Règles d'audit statique (module `audit.py`)
+
+| Règle | Sévérité | Déclencheur |
+|---|---|---|
+| `secret_in_code` | medium | Variable nommée `API_KEY`, `SECRET`, `PASSWORD`, `TOKEN`, `PASS`, `AUTH`, `CREDENTIAL` avec une valeur littérale |
+| `debug_leftover` | medium | `print(`, `debug=` ou `console.log` dans le code |
+| `sql_concatenation` | medium | Requête `SELECT` avec concaténation de chaînes |
+| `dependency_audit_failed` | — | `pip-audit`/`npm audit` indisponible (rare) |
+
+Les fichiers `node_modules`, `.git`, `venv` et `__pycache__` sont exclus de l'audit source. Les logs sont rattachés à un projet si le chemin du log correspond au chemin du projet ou commence par celui-ci.
+
+### Scan (`POST /api/v1/scan`)
+
+1. Audit statique de chaque projet enregistré (code source + dépendances).
+2. Lecture des fichiers de logs listés dans `LOG_PATHS`.
+3. Persistance des findings, avec déduplication sur `(rule, project_id, source, line)`.
+4. Génération d'une recommandation pour chaque finding qui n'en a pas (via le LLM ; aucune recommandation si `LLM_API_KEY` est absent ou si le fournisseur est injoignable).
+
+Le scan est idempotent : les findings déjà présents ne sont pas dupliqués.
+
+---
+
+## Lancement des tests
+
+Les dépendances (dont `pytest` et `httpx`) sont listées dans `requirements.txt`. Depuis la racine du projet :
+
+```bash
+pip install -r requirements.txt
+pytest
+```
+
+`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API et le scan (environ 74 tests).
+
+---
+
+## Structure du projet
+
+```
+.
+├── security_agent/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── rules.py
+│   ├── collector.py
+│   ├── audit.py
+│   ├── llm.py
+│   ├── store.py
+│   ├── api.py
+│   └── main.py
+├── tests/
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+├── pytest.ini
+└── .env.example
+```

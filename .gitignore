@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# pytest
+.pytest_cache/
+
+# Environment variables (keep .env.example)
+.env
+!.env.example
+
+# Local data / databases
+data/
+*.db
+
+# Virtual environments
+.venv/
+venv/
+
+# IDEs
+.idea/
+.vscode/
+
+# Gemini CLI local config (contains local MCP credentials)
+.gemini/
