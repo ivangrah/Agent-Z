@@ -2,6 +2,13 @@ import os
 from dataclasses import dataclass
 
 
+DEFAULT_DATABASE_URL = "sqlite:///data/security_agent.db"
+
+VALID_PROVIDERS = {"openai", "anthropic", "groq"}
+
+DEFAULT_SCAN_INTERVAL_SECONDS = 300
+
+
 @dataclass
 class Settings:
     log_paths: list[str]
@@ -10,17 +17,26 @@ class Settings:
     llm_api_key: str | None
     llm_model: str | None
     database_url: str
-
-
-DEFAULT_DATABASE_URL = "sqlite:///data/security_agent.db"
-
-VALID_PROVIDERS = {"openai", "anthropic", "groq"}
+    scan_interval_seconds: int = DEFAULT_SCAN_INTERVAL_SECONDS
 
 
 def _csv(value):
     if not value:
         return []
     return [v.strip() for v in value.split(",") if v.strip()]
+
+
+def _scan_interval() -> int:
+    raw = os.environ.get("SCAN_INTERVAL_SECONDS")
+    if raw is None or raw == "":
+        return DEFAULT_SCAN_INTERVAL_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"invalid SCAN_INTERVAL_SECONDS: {raw}") from None
+    if value < 0:
+        raise ValueError(f"invalid SCAN_INTERVAL_SECONDS: {raw}")
+    return value
 
 
 def load_settings() -> Settings:
@@ -34,4 +50,5 @@ def load_settings() -> Settings:
         llm_api_key=os.environ.get("LLM_API_KEY") or None,
         llm_model=os.environ.get("LLM_MODEL") or None,
         database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
+        scan_interval_seconds=_scan_interval(),
     )

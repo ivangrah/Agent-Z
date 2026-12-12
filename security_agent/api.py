@@ -1,4 +1,9 @@
+import asyncio
 import os
+import sys
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
@@ -42,6 +47,35 @@ class APIError(Exception):
 class ProjectCreate(BaseModel):
     path: str = Field(min_length=1)
     name: Optional[str] = None
+
+
+async def _periodic_loop(app: FastAPI, interval_seconds: int) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        await asyncio.to_thread(_auto_scan, app)
+
+
+def _auto_scan(app: FastAPI) -> None:
+    try:
+        app.state.scan_tick()
+    except Exception as exc:  # la boucle doit survivre à une erreur de scan
+        print(f"warning: periodic scan failed: {exc}", file=sys.stderr)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = None
+    if app.state.scan_state["enabled"]:
+        task = asyncio.create_task(_periodic_loop(app, app.state.scan_state["interval_seconds"]))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 def require_api_key(
@@ -107,7 +141,17 @@ def _persist_finding(rule, project_id, source, line, snippet, message, severity,
 
 
 def create_app() -> FastAPI:
-    app = FastAPI()
+    settings = load_settings()
+    app = FastAPI(lifespan=lifespan)
+
+    app.state.scan_lock = threading.Lock()
+    app.state.scan_state = {
+        "enabled": settings.scan_interval_seconds > 0,
+        "interval_seconds": settings.scan_interval_seconds,
+        "last_scan_at": None,
+        "last_status": None,
+        "last_error": None,
+    }
 
     @app.exception_handler(APIError)
     async def api_error_handler(request: Request, exc: APIError):
@@ -234,10 +278,53 @@ def create_app() -> FastAPI:
             if content is not None:
                 add_recommendation(f.id, content)
 
-    @app.post("/api/v1/scan", dependencies=[Depends(require_api_key)])
-    def scan_endpoint():
+    def _do_scan() -> None:
         _persist_scan_findings()
         _add_missing_recommendations()
+
+    def _scan_tick() -> bool:
+        state = app.state.scan_state
+        if not app.state.scan_lock.acquire(blocking=False):
+            return False
+        state["last_scan_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            app.state.run_scan()
+        except Exception as exc:
+            state["last_status"] = "error"
+            state["last_error"] = str(exc)
+        else:
+            state["last_status"] = "ok"
+            state["last_error"] = None
+        finally:
+            app.state.scan_lock.release()
+        return True
+
+    app.state.run_scan = _do_scan
+    app.state.scan_tick = _scan_tick
+
+    @app.get("/api/v1/scanner", dependencies=[Depends(require_api_key)])
+    def scanner_status():
+        state = app.state.scan_state
+        return {
+            "data": {
+                "enabled": state["enabled"],
+                "interval_seconds": state["interval_seconds"],
+                "last_scan_at": state["last_scan_at"],
+                "last_status": state["last_status"],
+                "last_error": state["last_error"],
+            }
+        }
+
+    @app.post("/api/v1/scan", dependencies=[Depends(require_api_key)])
+    def scan_endpoint():
+        if not _scan_tick():
+            raise APIError(
+                status_code=409,
+                code="scan_in_progress",
+                message="a scan is already running",
+            )
+        if app.state.scan_state["last_status"] == "error":
+            raise APIError(status_code=500, code="scan_failed", message="scan failed")
         projects = get_all_projects()
         findings = get_findings()
         recommendations = get_recommendations()

@@ -73,6 +73,7 @@ Variables lues par `security_agent/config.py` (voir `.env.example` pour un modè
 | `LLM_API_KEY` | non | *(vide)* | Clé API du fournisseur ; sans elle, aucune recommandation LLM n'est générée |
 | `LLM_MODEL` | non | *(vide)* | Surcharge du modèle par défaut du fournisseur |
 | `DATABASE_URL` | non | `sqlite:///data/security_agent.db` | URL de la base de données SQLAlchemy |
+| `SCAN_INTERVAL_SECONDS` | non | `300` | Intervalle du scan automatique en secondes ; `0` désactive la détection périodique |
 
 Exemple (`.env`) :
 
@@ -83,9 +84,12 @@ LLM_PROVIDER=openai
 LLM_API_KEY=sk-...
 LLM_MODEL=
 DATABASE_URL=sqlite:///data/security_agent.db
+SCAN_INTERVAL_SECONDS=300
 ```
 
-Le `DATABASE_URL` par défaut place la base dans `/data` (monté dans le conteneur par Docker Compose).
+Le scan est **automatique** : une tâche de fond exécute la détection toutes les `SCAN_INTERVAL_SECONDS` (300 s par défaut) dès le démarrage du service. `POST /api/v1/scan` reste disponible pour forcer un scan immédiat. Un seul scan à la fois : si un scan est déjà en cours, la requête manuelle répond `409 scan_in_progress` et le tick automatique est sauté.
+
+Le `DATABASE_URL` par défaut est `sqlite:///data/security_agent.db` : chemin **relatif** au dossier de lancement, dont le répertoire parent est créé automatiquement au démarrage. Sous Docker Compose, la variable d'environnement du service force `sqlite:////data/security_agent.db` (chemin absolu dans le conteneur), ce qui garantit la persistance via le volume `./data:/data` — elle surcharge toute valeur de `.env`.
 
 ---
 
@@ -145,7 +149,8 @@ L'authentification s'applique à toutes les routes `/api/v1/*` si `API_KEYS` est
 | GET | `/api/v1/findings` | oui | Liste les findings | `200` — `{"data": [ ... ], "meta": {"total": N}}` |
 | GET | `/api/v1/findings/{finding_id}` | oui | Retourne un finding par identifiant | `200` — `{"data": { ... }}` |
 | GET | `/api/v1/recommendations` | oui | Liste les recommandations | `200` — `{"data": [ ... ]}` |
-| POST | `/api/v1/scan` | oui | Exécute le scan : audit statique des projets, collecte des logs de `LOG_PATHS`, persistance des findings (dédupliqués) puis génération des recommandations manquantes | `200` — `{"data": {"scanned_projects": [...], "findings_count": N, "recommendations_count": N}}` |
+| GET | `/api/v1/scanner` | oui | État du scan périodique : activé, intervalle, dernier scan, statut et dernière erreur | `200` — `{"data": {"enabled": true, "interval_seconds": 300, "last_scan_at": "...", "last_status": "ok", "last_error": null}}` |
+| POST | `/api/v1/scan` | oui | Force un scan : audit statique des projets, collecte des logs de `LOG_PATHS`, persistance des findings (dédupliqués) puis génération des recommandations manquantes | `200` — `{"data": {"scanned_projects": [...], "findings_count": N, "recommendations_count": N}}` ; `409` — `{"error": {"code": "scan_in_progress", ...}}` ; `500` — `{"error": {"code": "scan_failed", ...}}` |
 | `*` | `/api/v1/{full_path:path}` | — | Route inconnue | `404` — `{"error": {"code": "not_found", "message": "route not found: /..."}}` |
 
 ### Exemples
@@ -262,14 +267,16 @@ Priorité lorsqu'une même ligne déclenche plusieurs règles : `brute_force` > 
 
 Les fichiers `node_modules`, `.git`, `venv` et `__pycache__` sont exclus de l'audit source. Les logs sont rattachés à un projet si le chemin du log correspond au chemin du projet ou commence par celui-ci.
 
-### Scan (`POST /api/v1/scan`)
+### Scan (automatique et `POST /api/v1/scan`)
+
+Le service lance une boucle de fond au démarrage : après chaque intervalle `SCAN_INTERVAL_SECONDS`, il exécute le même scan que l'endpoint manuel, dans un thread pour ne pas bloquer l'API. Un verrou garantit qu'un seul scan tourne à la fois ; les erreurs sont enregistrées dans `GET /api/v1/scanner` et journalisées sur stderr, sans arrêter la boucle.
 
 1. Audit statique de chaque projet enregistré (code source + dépendances).
 2. Lecture des fichiers de logs listés dans `LOG_PATHS`.
 3. Persistance des findings, avec déduplication sur `(rule, project_id, source, line)`.
 4. Génération d'une recommandation pour chaque finding qui n'en a pas (via le LLM ; aucune recommandation si `LLM_API_KEY` est absent ou si le fournisseur est injoignable).
 
-Le scan est idempotent : les findings déjà présents ne sont pas dupliqués.
+Le scan est idempotent : les findings déjà présents ne sont pas dupliqués. La première exécution automatique a lieu après un intervalle complet ; `POST /api/v1/scan` permet de déclencher immédiatement un scan.
 
 ---
 
@@ -282,7 +289,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API et le scan (environ 74 tests).
+`pytest.ini` fixe `testpaths = tests` et `pythonpath = .`. La suite couvre la configuration, les règles, le collector, l'audit, le LLM, l'API, le scan et le scan périodique (87 tests au 12 décembre 2026).
 
 ---
 

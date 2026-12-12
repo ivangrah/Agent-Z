@@ -1,6 +1,6 @@
 import pytest
 
-from security_agent.config import load_settings
+from security_agent.config import Settings, load_settings
 
 
 def test_defaults(monkeypatch):
@@ -11,6 +11,7 @@ def test_defaults(monkeypatch):
         "LLM_API_KEY",
         "LLM_MODEL",
         "DATABASE_URL",
+        "SCAN_INTERVAL_SECONDS",
     ):
         monkeypatch.delenv(key, raising=False)
     s = load_settings()
@@ -20,6 +21,19 @@ def test_defaults(monkeypatch):
     assert s.llm_api_key is None
     assert s.llm_model is None
     assert s.database_url == "sqlite:///data/security_agent.db"
+    assert s.scan_interval_seconds == 300
+
+
+def test_settings_default_interval_keeps_construction_compatible():
+    s = Settings(
+        log_paths=[],
+        api_keys=[],
+        llm_provider="openai",
+        llm_api_key=None,
+        llm_model=None,
+        database_url="sqlite://",
+    )
+    assert s.scan_interval_seconds == 300
 
 
 def test_csv_parsing(monkeypatch):
@@ -32,5 +46,22 @@ def test_csv_parsing(monkeypatch):
 
 def test_invalid_llm_provider(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "bogus")
+    with pytest.raises(ValueError):
+        load_settings()
+
+
+def test_scan_interval_custom(monkeypatch):
+    monkeypatch.setenv("SCAN_INTERVAL_SECONDS", "60")
+    assert load_settings().scan_interval_seconds == 60
+
+
+def test_scan_interval_zero_disables(monkeypatch):
+    monkeypatch.setenv("SCAN_INTERVAL_SECONDS", "0")
+    assert load_settings().scan_interval_seconds == 0
+
+
+@pytest.mark.parametrize("value", ["abc", "-1"])
+def test_scan_interval_invalid(monkeypatch, value):
+    monkeypatch.setenv("SCAN_INTERVAL_SECONDS", value)
     with pytest.raises(ValueError):
         load_settings()

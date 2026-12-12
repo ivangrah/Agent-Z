@@ -1,6 +1,7 @@
 import os
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 
 from datetime import datetime, timezone
 from typing import Optional
@@ -57,6 +58,9 @@ def get_engine():
 
 
 def init_db():
+    url = make_url(load_settings().database_url)
+    if url.get_backend_name() == "sqlite" and url.database and url.database != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(url.database)), exist_ok=True)
     Base.metadata.create_all(get_engine())
 
 
